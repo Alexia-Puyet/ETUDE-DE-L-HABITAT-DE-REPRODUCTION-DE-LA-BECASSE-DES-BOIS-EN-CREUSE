@@ -1,0 +1,373 @@
+# PROJET : ÉTUDE DE L'HABITAT DE REPRODUCTION DE LA BÉCASSE DES BOIS EN CREUSE
+# SCRIPT R : ANALYSES PAYSAGÈRES, TOPOGRAPHIQUES ET MODÉLISATION (BORUTA)
+# AUTEUR : Alexia PUYET (M1 BEE)
+# CO-ENCADREMENT : Aurélie DAVRANCHE & Séverine DETIANGE
+
+# 1. PRÉPARATION DE L'ENVIRONNEMENT ET DES DONNÉES ----
+
+# ---- 1.1 Chargement des bibliothèques ----
+library(tidyverse)  # Manipulation avancée des données et visualisation (ggplot2, dplyr)
+library(Boruta)     # Algorithme de sélection de variables basé sur les forêts aléatoires
+library(car)        # Outils statistiques complémentaires (ex. test d'hypothèses)
+
+# ---- 1.2 Définition des répertoires de travail ----
+chemin_projet <- "C:/Users/stagi/OneDrive - chasseurdefrance.com/Bureau/2_Rapport_memoire/R"
+
+# Structuration des répertoires d'importation et d'exportation pour 2025 et 2026
+chemin_donnees_2025 <- file.path(chemin_projet, "bases_de_donnees_2025")
+chemin_resultats_tests_stats_2025 <- file.path(chemin_projet, "resultats_tests_stats_2025")
+
+chemin_donnees_2026 <- file.path(chemin_projet, "bases_de_donnees_2026")
+chemin_resultats_tests_stats_2026 <- file.path(chemin_projet, "resultats_tests_stats_2026")
+
+
+# ---- 1.3 Importation des bases de présence/absence ----
+
+# Base d'observations de terrain 2025 (données de base acquises par le réseau FDC23)
+bd_presence_2025 <- read.csv(
+  file = file.path(chemin_donnees_2025, "pres_abs_id_2025.csv"),
+  header = TRUE, sep = ";", dec = ","
+)
+
+# Base d'observations de terrain 2026 (effort renforcé à 3 passages)
+bd_presence_2026 <- read.csv(
+  file = file.path(chemin_donnees_2026, "pres_abs_id_2026.csv"),
+  header = TRUE, sep = ";", dec = ","
+)
+
+# Contrôle des effectifs de détection à l'échelle des passages individuels
+table(bd_presence_2025$presence)
+table(bd_presence_2026$presence)
+
+
+# ---- 1.4 Définition des fonctions de synthèse statistique ----
+
+# Fonction calculant la distribution détaillée des variables environnementales 
+# pour l'exportation des statistiques descriptives vers le rapport
+resume_distribution <- function(data, variables, groupe) {
+  resultat <- lapply(variables, function(var) {
+    x <- data[[var]]
+    data.frame(
+      variable = var,
+      groupe = groupe,
+      minimum = min(x, na.rm = TRUE),
+      Q1 = quantile(x, probs = 0.25, na.rm = TRUE),
+      mediane = median(x, na.rm = TRUE),
+      moyenne = mean(x, na.rm = TRUE),
+      Q3 = quantile(x, probs = 0.75, na.rm = TRUE),
+      maximum = max(x, na.rm = TRUE)
+    )
+  })
+  do.call(rbind, resultat)
+}
+
+
+# 2. ANALYSE ET MODÉLISATION DE LA CAMPAGNE DE TERRAIN 2026 ----
+
+# ---- 2.1 Structuration de la base de données 2026 (Tampon de 1 440 m) ----
+
+# Importation de l'extraction SIG contenant les descripteurs paysagers
+bd_all_in_1440m_2026 <- read.csv(
+  file = file.path(chemin_donnees_2026, "all_in_1440m_2026.csv"),
+  header = TRUE, sep = ";", dec = ","
+)
+
+# Jointure attributaire entre les données environnementales et les observations 
+bd_all_in_1440m_2026_complete <- merge(
+  bd_presence_2026, bd_all_in_1440m_2026, by = "id"
+)
+
+# ---- 2.2 Regroupement au niveau du site (Priorisation biologique de la présence) ----
+# Le suivi comprenant plusieurs passages crépusculaires par point d'écoute,
+# nous agrégeons les données pour que l'unité statistique soit le site géographique.
+# Si l'espèce a été détectée sur au moins un passage, le site est classé "VRAI" (Présence).
+# Cette méthode minimise l'impact des faux négatifs sur l'analyse de sélection d'habitat.
+bd_all_in_1440m_2026_site <- bd_all_in_1440m_2026_complete %>%
+  arrange(numsite, desc(presence)) %>%
+  group_by(numsite) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# Contrôle d'unicité des sites et affichage du ratio présence/absence final
+anyDuplicated(bd_all_in_1440m_2026_site$numsite)
+table(bd_all_in_1440m_2026_site$presence)
+
+
+# ---- 2.3 Préparation des données pour l'algorithme de classification ----
+# Conversion de la variable dépendante en type factor (nécessaire pour la forêt aléatoire)
+bd_all_in_1440m_2026_site$presence <- as.factor(bd_all_in_1440m_2026_site$presence)
+
+# Séparation des groupes Presence / Absence pour l'analyse descriptive ultérieure
+presence_all_in_1440m_2026 <- bd_all_in_1440m_2026_site %>% filter(presence == "VRAI")
+absence_all_in_1440m_2026  <- bd_all_in_1440m_2026_site %>% filter(presence == "FAUX")
+
+
+# ---- 2.4 Sélection globale des variables explicatives via l'algorithme Boruta ----
+# Boruta évalue l'importance des variables en les comparant à des copies aléatoires 
+# (shadow features). Les variables conservées ("Confirmed") sont plus discriminantes 
+# que le hasard statistique.
+boruta_all_in_1440m_2026 <- Boruta(
+  presence ~ . - numsite - id,
+  data = bd_all_in_1440m_2026_site,
+  doTrace = 0
+)
+
+# Récupération et exportation des scores d'importance
+importance_boruta_all_in_1440m_2026 <- attStats(boruta_all_in_1440m_2026)
+
+write.csv(
+  importance_boruta_all_in_1440m_2026,
+  file.path(chemin_resultats_tests_stats_2026, "importance_boruta_all_in_1440m_2026.csv"),
+  row.names = TRUE
+)
+
+# Exportation graphique des décisions du modèle Boruta (Annexe)
+png(
+  file.path(chemin_resultats_tests_stats_2026, "graphique_boruta_all_in_1440m_2026.png"),
+  width = 1200, height = 800
+)
+plot(boruta_all_in_1440m_2026, las = 2, cex.axis = 0.7)
+dev.off()
+
+# Filtrage et mémorisation des variables validées ("Confirmed")
+variables_all_in_1440m_2026 <- rownames(
+  importance_boruta_all_in_1440m_2026[importance_boruta_all_in_1440m_2026$decision == "Confirmed", , drop = FALSE]
+)
+
+
+# ---- 2.5 Tests de distribution et comparaison statistique univariée ----
+
+# Définition d'une fonction univariée appliquée à chaque variable retenue
+analyse_variable_all_in_1440m_2026 <- function(variable) {
+  
+  # Récupération des données d'intérêt
+  valeurs_presence <- na.omit(presence_all_in_1440m_2026[[variable]])
+  valeurs_absence  <- na.omit(absence_all_in_1440m_2026[[variable]])
+  
+  # Test de normalité de Shapiro-Wilk (groupe Présence)
+  # Nécessite au moins 3 valeurs distinctes pour être calculé
+  if(length(unique(valeurs_presence)) > 1 && length(valeurs_presence) >= 3) {
+    shapiro_presence <- shapiro.test(valeurs_presence)
+  } else {
+    shapiro_presence <- list(statistic = NA, p.value = NA)
+  }
+  
+  # Test de normalité de Shapiro-Wilk (groupe Absence)
+  if(length(unique(valeurs_absence)) > 1 && length(valeurs_absence) >= 3) {
+    shapiro_absence <- shapiro.test(valeurs_absence)
+  } else {
+    shapiro_absence <- list(statistic = NA, p.value = NA)
+  }
+  
+  # Test non-paramétrique de Wilcoxon-Mann-Whitney
+  # Préféré ici car les variables environnementales ne suivent généralement pas 
+  # de loi normale (forte proportion de zéros ou d'asymétrie) même malgré les
+  # tentatives de transformation en log +1, etc.
+  wilcoxon <- wilcox.test(
+    bd_all_in_1440m_2026_site[[variable]] ~ bd_all_in_1440m_2026_site$presence,
+    na.action = na.omit
+  )
+  
+  # Calcul des valeurs médianes de centralité
+  mediane_presence <- median(valeurs_presence, na.rm = TRUE)
+  mediane_absence  <- median(valeurs_absence, na.rm = TRUE)
+  
+  # Structuration du tableau récapitulatif univarié (Tableau 3 de ton rapport)
+  data.frame(
+    variable = variable,
+    W_shapiro_presence = unname(shapiro_presence$statistic),
+    p_shapiro_presence = shapiro_presence$p.value,
+    W_shapiro_absence  = unname(shapiro_absence$statistic),
+    p_shapiro_absence  = shapiro_absence$p.value,
+    W_wilcoxon         = unname(wilcoxon$statistic),
+    p_wilcoxon         = wilcoxon$p.value,
+    mediane_absence    = mediane_absence,
+    mediane_presence   = mediane_presence,
+    tendance           = ifelse(mediane_presence > mediane_absence, "Favorable",
+                                ifelse(mediane_presence < mediane_absence, "Défavorable", "Identique"))
+  )
+}
+
+# Application systématique de la fonction à l'ensemble des variables d'intérêt
+resultats_tests_all_in_1440m_2026 <- do.call(
+  rbind, lapply(variables_all_in_1440m_2026, analyse_variable_all_in_1440m_2026)
+)
+
+# Exportation des tests statistiques
+write.csv(
+  resultats_tests_all_in_1440m_2026,
+  file.path(chemin_resultats_tests_stats_2026, "resultats_finaux_tests_all_in_1440m_2026.csv"),
+  row.names = FALSE
+)
+
+
+# ---- 2.6 Synthèse descriptive des distributions ----
+# Calcul des statistiques de dispersion complètes (min, Q1, médiane, Q3, max) pour le rapport
+resume_presence_all_in_1440m_2026 <- resume_distribution(
+  presence_all_in_1440m_2026, variables_all_in_1440m_2026, "Présence"
+)
+resume_absence_all_in_1440m_2026  <- resume_distribution(
+  absence_all_in_1440m_2026, variables_all_in_1440m_2026, "Absence"
+)
+
+# Assemblage et exportation de la synthèse
+resume_all_in_1440m_2026 <- rbind(resume_presence_all_in_1440m_2026, resume_absence_all_in_1440m_2026)
+
+write.csv(
+  resume_all_in_1440m_2026,
+  file.path(chemin_resultats_tests_stats_2026, "resume_distributions_all_in_1440m_2026.csv"),
+  row.names = FALSE
+)
+
+
+# 3. ANALYSE ET MODÉLISATION DE LA CAMPAGNE DE TERRAIN 2025 ----
+
+# ---- 3.1 Structuration de la base de données 2025 (Tampon de 1 440 m) ----
+
+# Importation de l'extraction SIG contenant les descripteurs paysagers de 2025
+bd_all_in_1440m_2025 <- read.csv(
+  file = file.path(chemin_donnees_2025, "all_in_1440m_2025.csv"),
+  header = TRUE, sep = ";", dec = ","
+)
+
+# Jointure attributaire entre les variables environnementales et les présences/absences 2025
+bd_all_in_1440m_2025_complete <- merge(
+  bd_presence_2025, bd_all_in_1440m_2025, by = "id"
+)
+
+
+# ---- 3.2 Regroupement au niveau du site (Priorisation biologique de la présence) ----
+# Comme pour 2026, si un site présente au moins une détection sur l'un des deux passages 
+# de 2025, il est qualifié de positif (VRAI). Cette méthode robuste atténue le biais 
+# lié à la détectabilité imparfaite de l'espèce lors des suivis crépusculaires.
+bd_all_in_1440m_2025_site <- bd_all_in_1440m_2025_complete %>%
+  arrange(numsite, desc(presence)) %>%
+  group_by(numsite) %>%
+  slice_head(n = 1) %>%
+  ungroup()
+
+# Contrôle de la structure : vérification de l'absence de doublons et effectifs du ratio
+anyDuplicated(bd_all_in_1440m_2025_site$numsite)
+table(bd_all_in_1440m_2025_site$presence)
+
+
+# ---- 3.3 Préparation des données pour l'algorithme Boruta ----
+# Passage de la variable présence en facteur pour permettre une classification par forêt aléatoire
+bd_all_in_1440m_2025_site$presence <- as.factor(bd_all_in_1440m_2025_site$presence)
+
+# Séparation statistique pour les analyses descriptives à venir
+presence_all_in_1440m_2025 <- bd_all_in_1440m_2025_site %>% filter(presence == "VRAI")
+absence_all_in_1440m_2025  <- bd_all_in_1440m_2025_site %>% filter(presence == "FAUX")
+
+
+# ---- 3.4 Sélection des variables discriminantes via l'algorithme Boruta ----
+# Exécution du modèle Boruta pour isoler les variables environnementales significatives en 2025
+boruta_all_in_1440m_2025 <- Boruta(
+  presence ~ . - numsite - id,
+  data = bd_all_in_1440m_2025_site,
+  doTrace = 0
+)
+
+# Extraction des scores d'importance et décision du modèle statistique
+importance_boruta_all_in_1440m_2025 <- attStats(boruta_all_in_1440m_2025)
+
+# Sauvegarde des résultats Boruta 2025 sous format CSV (utile pour ton rapport)
+write.csv(
+  importance_boruta_all_in_1440m_2025,
+  file.path(chemin_resultats_tests_stats_2025, "importance_boruta_all_in_1440m_2025.csv"),
+  row.names = TRUE
+)
+
+# Exportation du graphique Boruta 2025 en haute résolution (pour tes Annexes)
+png(
+  file.path(chemin_resultats_tests_stats_2025, "graphique_boruta_all_in_1440m_2025.png"),
+  width = 1200, height = 800
+)
+plot(boruta_all_in_1440m_2025, las = 2, cex.axis = 0.7)
+dev.off()
+
+# Stockage des variables validées ("Confirmed") par le modèle pour l'analyse univariée
+variables_all_in_1440m_2025 <- rownames(
+  importance_boruta_all_in_1440m_2025[importance_boruta_all_in_1440m_2025$decision == "Confirmed", , drop = FALSE]
+)
+
+
+# ---- 3.5 Tests statistiques univariés pour les variables retenues ----
+
+# Application de la fonction d'analyse univariée aux variables validées en 2025
+analyse_variable_all_in_1440m_2025 <- function(variable) {
+  
+  # Extraction des distributions par groupe
+  valeurs_presence <- na.omit(presence_all_in_1440m_2025[[variable]])
+  valeurs_absence  <- na.omit(absence_all_in_1440m_2025[[variable]])
+  
+  # Test de normalité de Shapiro-Wilk (Présences) - requiert au moins 3 valeurs distinctes
+  if(length(unique(valeurs_presence)) > 1 && length(valeurs_presence) >= 3) {
+    shapiro_presence <- shapiro.test(valeurs_presence)
+  } else {
+    shapiro_presence <- list(statistic = NA, p.value = NA)
+  }
+  
+  # Test de normalité de Shapiro-Wilk (Absences)
+  if(length(unique(valeurs_absence)) > 1 && length(valeurs_absence) >= 3) {
+    shapiro_absence <- shapiro.test(valeurs_absence)
+  } else {
+    shapiro_absence <- list(statistic = NA, p.value = NA)
+  }
+  
+  # Test non-paramétrique de Wilcoxon-Mann-Whitney (comparaison des médianes)
+  wilcoxon <- wilcox.test(
+    bd_all_in_1440m_2025_site[[variable]] ~ bd_all_in_1440m_2025_site$presence,
+    na.action = na.omit
+  )
+  
+  # Calcul des médianes de chaque groupe
+  mediane_presence <- median(valeurs_presence, na.rm = TRUE)
+  mediane_absence  <- median(valeurs_absence, na.rm = TRUE)
+  
+  # Structuration de la ligne de résultats (alimente le Tableau 1 de ton rapport)
+  data.frame(
+    variable = variable,
+    W_shapiro_presence = unname(shapiro_presence$statistic),
+    p_shapiro_presence = shapiro_presence$p.value,
+    W_shapiro_absence  = unname(shapiro_absence$statistic),
+    p_shapiro_absence  = shapiro_absence$p.value,
+    W_wilcoxon         = unname(wilcoxon$statistic),
+    p_wilcoxon         = wilcoxon$p.value,
+    mediane_absence    = mediane_absence,
+    mediane_presence   = mediane_presence,
+    tendance           = ifelse(mediane_presence > mediane_absence, "Favorable",
+                                ifelse(mediane_presence < mediane_absence, "Défavorable", "Identique"))
+  )
+}
+
+# Exécution de la fonction sur l'ensemble des variables sélectionnées en 2025
+resultats_tests_all_in_1440m_2025 <- do.call(
+  rbind, lapply(variables_all_in_1440m_2025, analyse_variable_all_in_1440m_2025)
+)
+
+# Exportation des statistiques de comparaison univariée 2025
+write.csv(
+  resultats_tests_all_in_1440m_2025,
+  file.path(chemin_resultats_tests_stats_2025, "resultats_finaux_tests_all_in_1440m_2025.csv"),
+  row.names = FALSE
+)
+
+
+# ---- 3.6 Synthèse descriptive des distributions 2025 ----
+# Calcul des résumés de distribution complets (min, max, quartiles) pour ton rapport
+resume_presence_all_in_1440m_2025 <- resume_distribution(
+  presence_all_in_1440m_2025, variables_all_in_1440m_2025, "Présence"
+)
+resume_absence_all_in_1440m_2025  <- resume_distribution(
+  absence_all_in_1440m_2025, variables_all_in_1440m_2025, "Absence"
+)
+
+# Fusion et exportation des synthèses descriptives de la campagne 2025
+resume_all_in_1440m_2025 <- rbind(resume_presence_all_in_1440m_2025, resume_absence_all_in_1440m_2025)
+
+write.csv(
+  resume_all_in_1440m_2025,
+  file.path(chemin_resultats_tests_stats_2025, "resume_distributions_all_in_1440m_2025.csv"),
+  row.names = FALSE
+)
